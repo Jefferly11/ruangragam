@@ -1,16 +1,16 @@
-/* RuangRagam 2.727: Main Application Script
- * Mengelola katalog 2.727 WBTbI resmi, video latar sinematik, pembaca cerita + audio TTS,
- * ringkasan Wikipedia langsung, peta statistik interaktif, kuis 2 mode, dan Paspor Budaya.
+/* RuangRagam 2.727: Visual & Interactive Application Script
+ * Mengelola 2.727 WBTbI resmi, sistem foto 3 lapis (foto asli budaya, live Wikipedia photo upgrade,
+ * foto 34 provinsi), video latar sinematik, kartu visual 3D, Story Reader bertab + TTS, kuis & Paspor Budaya.
  */
 
 (function () {
   "use strict";
 
   const PAGE_SIZE = 24;
-  const STORAGE_FAV = "ruangragam_v2_favs";
-  const STORAGE_READ = "ruangragam_v2_read";
-  const STORAGE_STORIES = "ruangragam_v2_user_stories";
-  const STORAGE_THEME = "ruangragam_v2_theme";
+  const STORAGE_FAV = "ruangragam_v3_favs";
+  const STORAGE_READ = "ruangragam_v3_read";
+  const STORAGE_STORIES = "ruangragam_v3_user_stories";
+  const STORAGE_THEME = "ruangragam_v3_theme";
 
   const VIDEO_SCENES = [
     {
@@ -35,11 +35,21 @@
     }
   ];
 
+  const SHOWCASE_GROUPS = {
+    unesco: ["angklung", "batik indonesia", "tari saman", "noken"],
+    musik: ["sasando", "gamelan", "kolintang", "tari kecak"],
+    kuliner: ["rendang", "pempek", "papeda", "sasirangan"],
+    arsitektur: ["rumah gadang", "pinisi", "tongkonan", "reog ponorogo"]
+  };
+
   const FONT_SCALES = [
     { label: "Normal", scale: 1 },
     { label: "Besar", scale: 1.15 },
     { label: "Ekstra", scale: 1.28 }
   ];
+
+  const DEFAULT_PHOTO =
+    "https://upload.wikimedia.org/wikipedia/commons/thumb/1/1f/Borobudur_2019.webm/1280px-Borobudur_2019.webm.jpg";
 
   const $ = (sel) => document.querySelector(sel);
   const esc = (str) =>
@@ -53,6 +63,8 @@
 
   const state = {
     meta: null,
+    photos: { provinces: {}, subcats: {}, cultures: {}, byName: {} },
+    livePhotoCache: {},
     items: [],
     filtered: [],
     page: 1,
@@ -62,10 +74,14 @@
     yearFilter: "Semua",
     sortBy: "featured",
     query: "",
+    showcaseKey: "unesco",
+    flashItem: null,
     activeItem: null,
+    activeStoryTab: "kisah",
     fontScaleIdx: 0,
     isSpeaking: false,
     wikiAbort: null,
+    wikiCache: {},
     lastFocused: null,
     quiz: {
       mode: "province",
@@ -92,29 +108,15 @@
     try {
       localStorage.setItem(key, JSON.stringify(val));
     } catch (e) {
-      /* ignore storage quota errors */
+      /* ignore */
     }
   }
 
-  function getFavs() {
-    return readJson(STORAGE_FAV, []).map(String);
-  }
-
-  function getRead() {
-    return readJson(STORAGE_READ, []).map(String);
-  }
-
-  function getUserStories() {
-    return readJson(STORAGE_STORIES, []);
-  }
-
-  function isFav(id) {
-    return getFavs().includes(String(id));
-  }
-
-  function isRead(id) {
-    return getRead().includes(String(id));
-  }
+  const getFavs = () => readJson(STORAGE_FAV, []).map(String);
+  const getRead = () => readJson(STORAGE_READ, []).map(String);
+  const getUserStories = () => readJson(STORAGE_STORIES, []);
+  const isFav = (id) => getFavs().includes(String(id));
+  const isRead = (id) => getRead().includes(String(id));
 
   function showToast(msg) {
     const el = $("#toast");
@@ -124,30 +126,116 @@
     window._rrToast = setTimeout(() => el.classList.remove("show"), 2600);
   }
 
-  /* ===== Theme Toggle (Light / Dark) ===== */
+  /* ===== 3-Tier Real Photo Resolver ===== */
+  function resolvePhoto(item) {
+    if (!item) return { url: DEFAULT_PHOTO, badge: "Foto Nusantara", specific: false };
+
+    if (state.livePhotoCache[item.id]) {
+      return { url: state.livePhotoCache[item.id], badge: "Foto Asli Budaya", specific: true };
+    }
+    if (state.photos.cultures && state.photos.cultures[item.id]) {
+      return { url: state.photos.cultures[item.id], badge: "Foto Asli Budaya", specific: true };
+    }
+    const nm = item.name.toLowerCase();
+    if (state.photos.byName) {
+      if (state.photos.byName[nm]) {
+        return { url: state.photos.byName[nm], badge: "Foto Asli Budaya", specific: true };
+      }
+      for (const key in state.photos.byName) {
+        if (key.length >= 5 && nm.includes(key)) {
+          return { url: state.photos.byName[key], badge: "Foto Budaya Serupa", specific: true };
+        }
+      }
+    }
+    if (state.photos.provinces && state.photos.provinces[item.province]) {
+      return {
+        url: state.photos.provinces[item.province],
+        badge: "Foto Daerah " + item.province,
+        specific: false
+      };
+    }
+    if (state.photos.subcats && state.photos.subcats[item.subcat]) {
+      return {
+        url: state.photos.subcats[item.subcat],
+        badge: "Ilustrasi " + item.subcat,
+        specific: false
+      };
+    }
+    return { url: DEFAULT_PHOTO, badge: "Foto Nusantara", specific: false };
+  }
+
+  async function upgradeVisiblePhotosFromWikipedia(itemsToCheck) {
+    const candidates = itemsToCheck.filter(
+      (it) =>
+        !it.isCommunity &&
+        it.wikiTitle &&
+        !resolvePhoto(it).specific &&
+        state.livePhotoCache[it.id] === undefined
+    );
+    if (!candidates.length) return;
+
+    const batch = candidates.slice(0, 20);
+    batch.forEach((it) => {
+      state.livePhotoCache[it.id] = "";
+    });
+
+    try {
+      const titles = batch.map((it) => it.wikiTitle).join("|");
+      const url =
+        "https://id.wikipedia.org/w/api.php?origin=*&action=query&prop=pageimages&pithumbsize=640&pilicense=any&redirects=1&format=json&titles=" +
+        encodeURIComponent(titles);
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      const q = data.query || {};
+      const norm = {};
+      (q.normalized || []).forEach((n) => (norm[n.from] = n.to));
+      const redir = {};
+      (q.redirects || []).forEach((r) => (redir[r.from] = r.to));
+      const thumbs = {};
+      Object.values(q.pages || {}).forEach((p) => {
+        const src = p.thumbnail && p.thumbnail.source;
+        if (src && !/flag_of|coat_of_arms|lambang_|locator_map|\.svg\.png/i.test(src)) {
+          thumbs[p.title] = src;
+        }
+      });
+
+      batch.forEach((it) => {
+        const t1 = norm[it.wikiTitle] || it.wikiTitle;
+        const t2 = redir[t1] || t1;
+        if (thumbs[t2]) {
+          state.livePhotoCache[it.id] = thumbs[t2];
+          const img = document.querySelector(`img[data-photo-id="${CSS.escape(it.id)}"]`);
+          const badge = document.querySelector(`[data-badge-id="${CSS.escape(it.id)}"]`);
+          if (img) img.src = thumbs[t2];
+          if (badge) badge.textContent = "Foto Asli Budaya";
+        }
+      });
+    } catch (e) {
+      /* gracefully keep province fallback photo */
+    }
+  }
+
+  /* ===== Theme Toggle (Dark Default per Reference, Full Light Mode Supported) ===== */
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     const btn = $("#themeToggle");
-    const isDark = theme === "dark";
-    btn.textContent = isDark ? "Mode Terang" : "Mode Gelap";
-    btn.setAttribute("aria-pressed", String(isDark));
+    const isLight = theme === "light";
+    btn.textContent = isLight ? "Mode Gelap" : "Mode Terang";
+    btn.setAttribute("aria-pressed", String(isLight));
     writeJson(STORAGE_THEME, theme);
   }
 
   function initTheme() {
-    const saved = readJson(STORAGE_THEME, null);
-    if (saved === "dark" || saved === "light") {
-      applyTheme(saved);
-    } else {
-      applyTheme("light");
-    }
+    const saved = readJson(STORAGE_THEME, "dark");
+    applyTheme(saved === "light" ? "light" : "dark");
     $("#themeToggle").addEventListener("click", () => {
-      const cur = document.documentElement.getAttribute("data-theme") || "light";
-      applyTheme(cur === "dark" ? "light" : "dark");
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(cur === "light" ? "dark" : "light");
     });
   }
 
-  /* ===== Mobile Navigation ===== */
+  /* ===== Navigation & Scroll Progress ===== */
   function initNav() {
     const btn = $("#menuToggle");
     const nav = $("#navLinks");
@@ -165,18 +253,22 @@
     });
 
     const prog = $("#scrollProgress");
-    window.addEventListener("scroll", () => {
-      const max = document.documentElement.scrollHeight - window.innerHeight;
-      prog.style.width = max > 0 ? `${(window.scrollY / max) * 100}%` : "0%";
-    }, { passive: true });
+    window.addEventListener(
+      "scroll",
+      () => {
+        const max = document.documentElement.scrollHeight - window.innerHeight;
+        prog.style.width = max > 0 ? `${(window.scrollY / max) * 100}%` : "0%";
+      },
+      { passive: true }
+    );
   }
 
-  /* ===== Cinematic Background Video ===== */
+  /* ===== Cinematic Background Video & Vertical Scene Rail (01-04) ===== */
   function initHeroVideo() {
     const video = $("#heroVideo");
     const pauseBtn = $("#videoPauseBtn");
     const caption = $("#sceneCaption");
-    const sceneButtons = document.querySelectorAll(".scene-btn");
+    const railBtns = document.querySelectorAll(".scene-rail-btn");
     const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     function updatePauseLabel(paused) {
@@ -200,12 +292,12 @@
       }
     });
 
-    sceneButtons.forEach((btn) => {
+    railBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.scene);
         const scene = VIDEO_SCENES[idx];
         if (!scene) return;
-        sceneButtons.forEach((b) => {
+        railBtns.forEach((b) => {
           const active = b === btn;
           b.classList.toggle("active", active);
           b.setAttribute("aria-pressed", String(active));
@@ -214,38 +306,48 @@
         const wasPaused = video.paused;
         video.poster = scene.poster;
         const source = video.querySelector("source");
-        if (source) {
-          source.src = scene.src;
-        } else {
-          video.src = scene.src;
-        }
+        if (source) source.src = scene.src;
+        else video.src = scene.src;
         video.load();
-        if (!wasPaused && !prefersReduced) {
-          video.play().catch(() => {});
-        }
-        showToast("Latar video diganti: " + scene.label);
+        if (!wasPaused && !prefersReduced) video.play().catch(() => {});
+        showToast("Adegan video: " + scene.label);
       });
+    });
+
+    /* Hero inline quick search */
+    $("#heroSearchForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = $("#heroSearchInput").value.trim();
+      state.query = val;
+      $("#searchInput").value = val;
+      applyFiltersAndRender(true);
+      $("#katalog").scrollIntoView({ behavior: "smooth" });
     });
   }
 
-  /* ===== Load 2,727 WBTbI Dataset ===== */
-  async function loadDataset() {
+  /* ===== Load 2,727 Dataset + Photos JSON ===== */
+  async function loadAllData() {
     try {
-      const res = await fetch("data/wbtb-2727.json");
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      state.meta = data.meta;
+      const [wbtbRes, photoRes] = await Promise.all([
+        fetch("data/wbtb-2727.json"),
+        fetch("data/photos.json").catch(() => null)
+      ]);
+      if (!wbtbRes.ok) throw new Error("HTTP " + wbtbRes.status);
+      const data = await wbtbRes.json();
+      if (photoRes && photoRes.ok) {
+        state.photos = await photoRes.json();
+      }
 
+      state.meta = data.meta;
       const domains = data.meta.domains;
       const provinces = data.meta.provinces;
       const regions = data.meta.regions;
       const subcats = data.meta.subcats;
 
-      const officialItems = data.items.map((row) => {
+      state.items = data.items.map((row) => {
         const prov = provinces[row[2]];
         const name = row[1];
         const wikiRaw = row[7];
-        const wikiTitle = wikiRaw === "=" ? name : wikiRaw;
         return {
           id: String(row[0]),
           name: name,
@@ -256,29 +358,30 @@
           year: row[4],
           reg: row[5],
           subcat: subcats[row[6]],
-          wikiTitle: wikiTitle,
+          wikiTitle: wikiRaw === "=" ? name : wikiRaw,
           isUnesco: row[8] === 1,
           isCommunity: false
         };
       });
 
-      state.items = officialItems;
       populateFilterSelects();
-      renderSpotlight();
-      renderDistributionBars();
-      applyFiltersAndRender();
+      renderPortraitShowcase();
+      renderFeatureBanner();
+      renderProvinceStripAndTimeline();
+      applyFiltersAndRender(true);
+      nextFlashcard();
       initQuiz();
       renderPaspor();
     } catch (err) {
       $("#cultureGrid").innerHTML = `
         <div class="state-box state-error">
           <h3>Gagal memuat arsip 2.727 budaya</h3>
-          <p>Pastikan halaman dibuka melalui server web (bukan langsung file://) agar file data/wbtb-2727.json dapat dibaca oleh browser.</p>
+          <p>Pastikan halaman dibuka melalui server web agar data/wbtb-2727.json dan data/photos.json dapat dibaca.</p>
           <button type="button" class="btn btn-primary btn-sm" id="retryLoadBtn">Coba muat ulang</button>
         </div>
       `;
       const retry = $("#retryLoadBtn");
-      if (retry) retry.addEventListener("click", loadDataset);
+      if (retry) retry.addEventListener("click", loadAllData);
     }
   }
 
@@ -302,6 +405,106 @@
     return userStories.concat(state.items);
   }
 
+  function findBestItemByKeyword(kw) {
+    const low = kw.toLowerCase();
+    return (
+      state.items.find((i) => i.name.toLowerCase() === low) ||
+      state.items.find((i) => i.name.toLowerCase().includes(low)) ||
+      state.items[0]
+    );
+  }
+
+  /* ===== 4-Column Tall Portrait Photo Showcase ===== */
+  function renderPortraitShowcase() {
+    const keys = SHOWCASE_GROUPS[state.showcaseKey] || SHOWCASE_GROUPS.unesco;
+    const picks = keys.map((k) => findBestItemByKeyword(k)).filter(Boolean);
+    const grid = $("#portraitGrid");
+
+    grid.innerHTML = picks
+      .map((item, idx) => {
+        const photo = resolvePhoto(item);
+        return `
+          <button type="button" class="portrait-card" data-open-showcase="${esc(item.id)}">
+            <img width="360" height="480" src="${esc(photo.url)}" alt="Foto ${esc(item.name)} dari ${esc(item.province)}" loading="lazy">
+            <div class="portrait-overlay">
+              <div class="portrait-rank">Sorotan 0${idx + 1} · ${esc(item.subcat)}</div>
+              <h3>${esc(item.name)}</h3>
+              <span>${esc(item.province)} · Penetapan ${esc(item.year)}</span>
+            </div>
+          </button>
+        `;
+      })
+      .join("");
+  }
+
+  /* ===== Full-Bleed Feature Banner (Bottom Reference Signature) ===== */
+  function renderFeatureBanner() {
+    const bgPhoto = state.photos.provinces["Papua Barat"] || DEFAULT_PHOTO;
+    $("#featureBgImg").src = bgPhoto;
+
+    const noken = findBestItemByKeyword("noken");
+    const pinisi = findBestItemByKeyword("pinisi");
+    const thumbs = [noken, pinisi].filter(Boolean);
+
+    $("#featureThumbs").innerHTML = thumbs
+      .map((it) => {
+        const ph = resolvePhoto(it);
+        return `
+          <button type="button" class="feature-thumb" data-open-thumb="${esc(it.id)}">
+            <img width="320" height="200" src="${esc(ph.url)}" alt="Foto ${esc(it.name)}" loading="lazy">
+            <span>${esc(it.name)} (${esc(it.province)})</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    $("#featurePlayBtn").onclick = () => {
+      const angklung = findBestItemByKeyword("angklung");
+      if (angklung) openStoryModal(angklung.id);
+    };
+  }
+
+  /* ===== 34 Province Photo Strip & Collapsible Timeline ===== */
+  function renderProvinceStripAndTimeline() {
+    const provCounts = {};
+    const yearCounts = {};
+    state.items.forEach((it) => {
+      provCounts[it.province] = (provCounts[it.province] || 0) + 1;
+      yearCounts[it.year] = (yearCounts[it.year] || 0) + 1;
+    });
+
+    const provSorted = Object.entries(provCounts).sort((a, b) => b[1] - a[1]);
+    $("#provinceStrip").innerHTML = provSorted
+      .map(([prov, cnt]) => {
+        const photoUrl = (state.photos.provinces && state.photos.provinces[prov]) || DEFAULT_PHOTO;
+        return `
+          <button type="button" class="prov-photo-card" data-jump-prov="${esc(prov)}">
+            <img width="320" height="200" src="${esc(photoUrl)}" alt="Foto ikon daerah ${esc(prov)}" loading="lazy">
+            <div class="prov-photo-info">
+              <strong>${esc(prov)}</strong>
+              <span>${cnt} Warisan Budaya</span>
+            </div>
+          </button>
+        `;
+      })
+      .join("");
+
+    const yearSorted = Object.entries(yearCounts).sort((a, b) => Number(b[0]) - Number(a[0]));
+    const maxYear = Math.max(...yearSorted.map((x) => x[1]), 1);
+    $("#yearBars").innerHTML = yearSorted
+      .map(
+        ([yr, cnt]) => `
+        <button type="button" class="bar-row" data-jump-year="${esc(yr)}">
+          <span>Tahun ${esc(yr)}</span>
+          <span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:${Math.round((cnt / maxYear) * 100)}%"></span></span>
+          <span class="bar-val">${cnt}</span>
+        </button>
+      `
+      )
+      .join("");
+  }
+
+  /* ===== Filter Selects ===== */
   function populateFilterSelects() {
     const regions = [...new Set(Object.values(state.meta.regions))].sort();
     const regionSelect = $("#regionSelect");
@@ -315,15 +518,15 @@
     const provSelect = $("#provinceSelect");
     const formProv = $("#storyProvince");
     state.meta.provinces.forEach((p) => {
-      const opt1 = document.createElement("option");
-      opt1.value = p;
-      opt1.textContent = p;
-      provSelect.appendChild(opt1);
+      const o1 = document.createElement("option");
+      o1.value = p;
+      o1.textContent = p;
+      provSelect.appendChild(o1);
 
-      const opt2 = document.createElement("option");
-      opt2.value = p;
-      opt2.textContent = p;
-      formProv.appendChild(opt2);
+      const o2 = document.createElement("option");
+      o2.value = p;
+      o2.textContent = p;
+      formProv.appendChild(o2);
     });
 
     const years = [...new Set(state.items.map((x) => x.year))].sort((a, b) => b - a);
@@ -336,21 +539,7 @@
     });
   }
 
-  /* ===== Hero Spotlight ===== */
-  function renderSpotlight() {
-    const featured = state.items.filter(
-      (i) => i.isUnesco || window.RUANGRAGAM_STORIES.getStory(i).isCurated
-    );
-    const pick = featured[Math.floor(Math.random() * featured.length)] || state.items[0];
-    if (!pick) return;
-    const story = window.RUANGRAGAM_STORIES.getStory(pick);
-    $("#spotlightMeta").textContent = `${pick.province} · Penetapan ${pick.year}`;
-    $("#spotlightTitle").textContent = pick.name;
-    $("#spotlightHook").textContent = story.hook;
-    $("#spotlightOpenBtn").onclick = () => openStoryModal(pick.id);
-  }
-
-  /* ===== Filter, Sort & Render Catalog ===== */
+  /* ===== Filter, Sort & Render Photo-First Catalog ===== */
   function applyFiltersAndRender(resetPage = true) {
     if (resetPage) state.page = 1;
     const all = getAllItems();
@@ -364,6 +553,7 @@
       if (state.yearFilter !== "Semua" && String(item.year) !== state.yearFilter) return false;
 
       if (state.domainFilter === "UNESCO" && !item.isUnesco) return false;
+      else if (state.domainFilter === "FotoAsli" && !resolvePhoto(item).specific) return false;
       else if (state.domainFilter === "Favorit" && !favs.includes(item.id)) return false;
       else if (state.domainFilter === "Dibaca" && !reads.includes(item.id)) return false;
       else if (/^[0-4]$/.test(state.domainFilter) && String(item.domainIdx) !== state.domainFilter) return false;
@@ -377,9 +567,17 @@
 
     if (state.sortBy === "featured") {
       list.sort((a, b) => {
-        const aCur = a.isCommunity ? 3 : (a.isUnesco ? 2 : (window.RUANGRAGAM_STORIES.getStory(a).isCurated ? 1 : 0));
-        const bCur = b.isCommunity ? 3 : (b.isUnesco ? 2 : (window.RUANGRAGAM_STORIES.getStory(b).isCurated ? 1 : 0));
-        if (bCur !== aCur) return bCur - aCur;
+        const aScore =
+          (a.isCommunity ? 10 : 0) +
+          (a.isUnesco ? 4 : 0) +
+          (resolvePhoto(a).specific ? 2 : 0) +
+          (window.RUANGRAGAM_STORIES.getStory(a).isCurated ? 2 : 0);
+        const bScore =
+          (b.isCommunity ? 10 : 0) +
+          (b.isUnesco ? 4 : 0) +
+          (resolvePhoto(b).specific ? 2 : 0) +
+          (window.RUANGRAGAM_STORIES.getStory(b).isCurated ? 2 : 0);
+        if (bScore !== aScore) return bScore - aScore;
         return b.year - a.year || a.name.localeCompare(b.name, "id");
       });
     } else if (state.sortBy === "newest") {
@@ -408,20 +606,13 @@
     $("#resultSummary").textContent =
       total > 0
         ? `Menampilkan ${startIdx + 1}-${startIdx + slice.length} dari ${total.toLocaleString("id-ID")} warisan budaya · ${getFavs().length} favorit · ${getRead().length} selesai dibaca`
-        : `Tidak ditemukan warisan budaya yang cocok dengan saringan saat ini.`;
+        : "Tidak ditemukan warisan budaya yang cocok dengan saringan saat ini.";
 
     if (!slice.length) {
-      const emptyReason =
-        state.domainFilter === "Favorit"
-          ? "Kamu belum menyimpan budaya favorit. Klik tombol Simpan pada kartu budaya mana saja untuk menambahkannya ke sini."
-          : state.domainFilter === "Dibaca"
-            ? "Belum ada cerita yang ditandai selesai dibaca. Buka salah satu cerita budaya lalu tekan Tandai selesai dibaca."
-            : "Tidak ada entri yang cocok dengan kombinasi kata kunci dan saringan saat ini. Coba ubah kata kunci atau atur ulang saringan.";
-
       grid.innerHTML = `
         <div class="state-box">
           <h3>Belum ada data pada saringan ini</h3>
-          <p>${esc(emptyReason)}</p>
+          <p>Ubah kata kunci pencarian atau atur ulang saringan untuk kembali melihat seluruh 2.727 warisan budaya Indonesia.</p>
           <button type="button" class="btn btn-primary btn-sm" id="emptyResetBtn">Tampilkan semua 2.727 budaya</button>
         </div>
       `;
@@ -433,6 +624,7 @@
 
     grid.innerHTML = slice
       .map((item) => {
+        const photo = resolvePhoto(item);
         const excerpt = item.isCommunity
           ? item.customStory
           : window.RUANGRAGAM_STORIES.getExcerpt(item);
@@ -441,28 +633,35 @@
         const regStr = item.reg ? ` · Reg ${item.reg}` : "";
 
         return `
-          <article class="culture-card ${item.isUnesco ? "is-featured" : ""}">
-            <div class="card-top">
-              <div class="card-meta">${esc(item.province)} · ${esc(item.year)}${esc(regStr)}</div>
+          <article class="culture-card">
+            <div class="card-photo-wrap">
+              <img
+                width="640"
+                height="400"
+                loading="lazy"
+                data-photo-id="${esc(item.id)}"
+                src="${esc(photo.url)}"
+                alt="Foto ${esc(item.name)} dari ${esc(item.province)}"
+              >
+              ${item.isUnesco ? '<span class="photo-unesco">UNESCO</span>' : ""}
+              <span class="photo-badge" data-badge-id="${esc(item.id)}">${esc(photo.badge)}</span>
               <button
                 type="button"
-                class="icon-btn ${fav ? "saved" : ""}"
+                class="fav-float-btn ${fav ? "saved" : ""}"
                 data-fav="${esc(item.id)}"
                 aria-pressed="${fav}"
                 aria-label="${fav ? "Hapus dari favorit" : "Simpan ke favorit"}: ${esc(item.name)}"
               >${fav ? "Tersimpan" : "Simpan"}</button>
             </div>
-            <h3>${esc(item.name)}</h3>
-            <div class="card-tags">
-              <span class="tag">${esc(item.subcat)}</span>
-              ${item.isUnesco ? '<span class="tag tag-unesco">UNESCO</span>' : ""}
-              ${item.isCommunity ? '<span class="tag tag-unesco">Komunitas</span>' : ""}
-              ${read ? '<span class="tag tag-read">Sudah dibaca</span>' : ""}
-            </div>
-            <p class="card-excerpt">${esc(excerpt)}</p>
-            <div class="card-footer">
-              <span class="card-domain">${esc(item.domain)}</span>
-              <button type="button" class="btn btn-outline btn-sm" data-open="${esc(item.id)}">Baca cerita</button>
+            <div class="card-body">
+              <div class="card-meta">${esc(item.province)} · ${esc(item.year)}${esc(regStr)}</div>
+              <h3>${esc(item.name)}</h3>
+              ${read ? '<div><span class="tag-read">Sudah dibaca</span></div>' : ""}
+              <p class="card-excerpt">${esc(excerpt)}</p>
+              <div class="card-footer">
+                <span class="card-domain">${esc(item.subcat)}</span>
+                <button type="button" class="btn btn-outline btn-sm" data-open="${esc(item.id)}">Baca cerita</button>
+              </div>
             </div>
           </article>
         `;
@@ -470,6 +669,7 @@
       .join("");
 
     renderPagination(totalPages);
+    upgradeVisiblePhotosFromWikipedia(slice);
   }
 
   function renderPagination(totalPages) {
@@ -494,6 +694,7 @@
     state.yearFilter = "Semua";
     state.domainFilter = "Semua";
     $("#searchInput").value = "";
+    $("#heroSearchInput").value = "";
     $("#regionSelect").value = "Semua";
     $("#provinceSelect").value = "Semua";
     $("#yearSelect").value = "Semua";
@@ -503,60 +704,31 @@
     applyFiltersAndRender(true);
   }
 
-  /* ===== Interactive Province & Year Bars ===== */
-  function renderDistributionBars() {
-    const provCounts = {};
-    const yearCounts = {};
-    state.items.forEach((it) => {
-      provCounts[it.province] = (provCounts[it.province] || 0) + 1;
-      yearCounts[it.year] = (yearCounts[it.year] || 0) + 1;
-    });
+  /* ===== Interactive Visual Flashcard ("Tebak Wujud Budaya") ===== */
+  function nextFlashcard() {
+    const pool = state.items.filter((i) => resolvePhoto(i).specific);
+    const list = pool.length ? pool : state.items;
+    if (!list.length) return;
+    const pick = list[Math.floor(Math.random() * list.length)];
+    state.flashItem = pick;
+    const ph = resolvePhoto(pick);
+    const story = window.RUANGRAGAM_STORIES.getStory(pick);
 
-    const provSorted = Object.entries(provCounts).sort((a, b) => b[1] - a[1]);
-    const maxProv = provSorted[0] ? provSorted[0][1] : 1;
-    $("#provinceBars").innerHTML = provSorted
-      .map(([prov, cnt]) => `
-        <button type="button" class="bar-row" data-jump-prov="${esc(prov)}">
-          <span class="bar-label" title="${esc(prov)}">${esc(prov)}</span>
-          <span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:${Math.round((cnt / maxProv) * 100)}%"></span></span>
-          <span class="bar-val">${cnt}</span>
-        </button>
-      `)
-      .join("");
+    const btn = $("#flashcardBtn");
+    btn.classList.remove("flipped");
+    btn.setAttribute("aria-pressed", "false");
+    $("#flashImg").src = ph.url;
+    $("#flashImg").alt = `Foto warisan budaya ${pick.subcat} untuk ditebak`;
+    $("#flashFrontHint").textContent = `Kategori: ${pick.subcat} · Penetapan ${pick.year}`;
+    $("#flashBackMeta").textContent = `${pick.province} · ${pick.domain} · ${pick.year}`;
+    $("#flashBackTitle").textContent = pick.name;
+    $("#flashBackHook").textContent = story.hook;
+  }
 
-    const yearSorted = Object.entries(yearCounts).sort((a, b) => Number(b[0]) - Number(a[0]));
-    const maxYear = Math.max(...yearSorted.map((x) => x[1]), 1);
-    $("#yearBars").innerHTML = yearSorted
-      .map(([yr, cnt]) => `
-        <button type="button" class="bar-row" data-jump-year="${esc(yr)}">
-          <span class="bar-label">Tahun ${esc(yr)}</span>
-          <span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:${Math.round((cnt / maxYear) * 100)}%"></span></span>
-          <span class="bar-val">${cnt}</span>
-        </button>
-      `)
-      .join("");
-
-    $("#provinceBars").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-jump-prov]");
-      if (!btn) return;
-      resetFilters();
-      state.provinceFilter = btn.dataset.jumpProv;
-      $("#provinceSelect").value = state.provinceFilter;
-      applyFiltersAndRender(true);
-      $("#katalog").scrollIntoView({ behavior: "smooth" });
-      showToast("Menampilkan budaya dari " + state.provinceFilter);
-    });
-
-    $("#yearBars").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-jump-year]");
-      if (!btn) return;
-      resetFilters();
-      state.yearFilter = btn.dataset.jumpYear;
-      $("#yearSelect").value = state.yearFilter;
-      applyFiltersAndRender(true);
-      $("#katalog").scrollIntoView({ behavior: "smooth" });
-      showToast("Menampilkan penetapan tahun " + state.yearFilter);
-    });
+  function toggleFlashcardFlip() {
+    const btn = $("#flashcardBtn");
+    const flipped = btn.classList.toggle("flipped");
+    btn.setAttribute("aria-pressed", String(flipped));
   }
 
   /* ===== Favorites & Read Tracking ===== */
@@ -592,11 +764,9 @@
     if (state.activeItem && state.activeItem.id === sid) updateModalButtons();
   }
 
-  /* ===== Story Reader Modal + TTS + Live Wikipedia ===== */
+  /* ===== Visual Story Reader Modal with Interactive 4 Tabs ===== */
   function stopSpeech() {
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     state.isSpeaking = false;
     const btn = $("#ttsBtn");
     if (btn) btn.textContent = "Dengarkan narasi (ID)";
@@ -610,73 +780,122 @@
     if (state.wikiAbort) state.wikiAbort.abort();
     state.lastFocused = document.activeElement;
     state.activeItem = item;
+    state.activeStoryTab = "kisah";
+
+    const photo = resolvePhoto(item);
+    $("#modalPhotoImg").src = photo.url;
+    $("#modalPhotoImg").alt = `Foto ${item.name} dari ${item.province}`;
+    $("#modalPhotoBadge").textContent = photo.badge;
 
     const regStr = item.reg ? ` · Reg ${item.reg}` : "";
     const unescoStr = item.isUnesco ? " · UNESCO" : "";
     $("#modalMeta").textContent = `${item.province} · ${item.domain} · ${item.year}${regStr}${unescoStr}`;
     $("#modalTitle").textContent = item.name;
 
-    if (item.isCommunity) {
-      $("#modalBody").innerHTML = `
-        <p class="story-hook">Cerita kiriman komunitas lokal dari ${esc(item.province)}.</p>
-        <div class="story-block">
-          <h3>Kisah yang dibagikan</h3>
-          <p>${esc(item.customStory)}</p>
-        </div>
-        <div class="story-block">
-          <h3>Sumber atau komunitas</h3>
-          <p>${esc(item.customSource || "Kiriman lokal di perangkat ini.")}</p>
-        </div>
-      `;
-    } else {
-      const s = window.RUANGRAGAM_STORIES.getStory(item);
-      $("#modalBody").innerHTML = `
-        <p class="story-hook">${esc(s.hook)}</p>
-        <div class="story-block">
-          <h3>Kisah dan Asal-Usul (${esc(s.readTime)})</h3>
-          <p>${esc(s.story)}</p>
-        </div>
-        <div class="story-block">
-          <h3>Konteks Wilayah ${esc(item.province)}</h3>
-          <p>${esc(s.provinceContext)}</p>
-        </div>
-        <div class="story-block">
-          <h3>Makna dan Nilai yang Dijaga</h3>
-          <p>${esc(s.meaning)}</p>
-        </div>
-        <div class="story-block">
-          <h3>Catatan Penetapan &amp; Fakta Menarik</h3>
-          <p>${esc(s.fact)}</p>
-        </div>
-        <div class="story-block">
-          <h3>Cara Ikut Melestarikan</h3>
-          <p>${esc(s.preserve)}</p>
-        </div>
-      `;
-    }
-
-    /* Reset Wikipedia box */
-    const wikiText = $("#wikiText");
-    const wikiBtn = $("#loadWikiBtn");
-    const wikiLink = $("#wikiExtLink");
-    if (item.isCommunity) {
-      $("#wikiBox").style.display = "none";
-    } else {
-      $("#wikiBox").style.display = "block";
-      const targetTitle = item.wikiTitle || item.name;
-      wikiText.textContent = `Klik tombol di bawah untuk mengambil ringkasan tambahan "${targetTitle}" dari Wikipedia Indonesia.`;
-      wikiBtn.style.display = "inline-flex";
-      wikiBtn.disabled = false;
-      wikiBtn.textContent = "Muat ringkasan Wikipedia";
-      wikiLink.style.display = "none";
-    }
-
+    setActiveStoryTab("kisah");
     updateModalButtons();
+
     const modal = $("#storyModal");
     modal.classList.add("open");
     modal.setAttribute("aria-hidden", "false");
     document.body.classList.add("no-scroll");
     $("#modalCloseBtn").focus();
+  }
+
+  function setActiveStoryTab(tabKey) {
+    state.activeStoryTab = tabKey;
+    document.querySelectorAll("#storyTabs [data-stab]").forEach((btn) => {
+      const active = btn.dataset.stab === tabKey;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    renderStoryTabContent();
+  }
+
+  function renderStoryTabContent() {
+    const item = state.activeItem;
+    if (!item) return;
+    const body = $("#modalBody");
+
+    if (item.isCommunity) {
+      body.innerHTML = `
+        <h3>Cerita Komunitas dari ${esc(item.province)}</h3>
+        <p>${esc(item.customStory)}</p>
+        <p><strong>Sumber atau komunitas:</strong> ${esc(item.customSource || "Kiriman lokal di perangkat ini.")}</p>
+      `;
+      return;
+    }
+
+    const s = window.RUANGRAGAM_STORIES.getStory(item);
+    if (state.activeStoryTab === "kisah") {
+      body.innerHTML = `
+        <h3>Pembuka Cerita (${esc(s.readTime)})</h3>
+        <p style="color:var(--ink);font-weight:600;">${esc(s.hook)}</p>
+        <h3>Kisah dan Asal-Usul</h3>
+        <p>${esc(s.story)}</p>
+        <h3>Konteks Daerah ${esc(item.province)}</h3>
+        <p>${esc(s.provinceContext)}</p>
+      `;
+    } else if (state.activeStoryTab === "makna") {
+      body.innerHTML = `
+        <h3>Makna dan Nilai Budaya</h3>
+        <p>${esc(s.meaning)}</p>
+        <h3>Klasifikasi Resmi</h3>
+        <p>${esc(item.name)} masuk dalam domain <strong>${esc(item.domain)}</strong> (${esc(item.subcat)}) dari Provinsi ${esc(item.province)}.</p>
+      `;
+    } else if (state.activeStoryTab === "fakta") {
+      body.innerHTML = `
+        <h3>Catatan Penetapan &amp; Fakta Menarik</h3>
+        <p>${esc(s.fact)}</p>
+        <h3>Cara Kamu Bisa Ikut Melestarikan</h3>
+        <p>${esc(s.preserve)}</p>
+      `;
+    } else if (state.activeStoryTab === "wiki") {
+      loadWikipediaIntoTab(item);
+    }
+  }
+
+  async function loadWikipediaIntoTab(item) {
+    const body = $("#modalBody");
+    const title = item.wikiTitle || item.name;
+    if (state.wikiCache[item.id]) {
+      const c = state.wikiCache[item.id];
+      body.innerHTML = `
+        <h3>Ringkasan Wikipedia Indonesia</h3>
+        <p>${esc(c.extract)}</p>
+        <a href="${esc(c.url)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">Buka artikel penuh di Wikipedia</a>
+      `;
+      return;
+    }
+
+    body.innerHTML = `<h3>Memuat ringkasan Wikipedia Indonesia...</h3><p>Menghubungi ensiklopedia terbuka untuk "${esc(title)}".</p>`;
+    if (state.wikiAbort) state.wikiAbort.abort();
+    state.wikiAbort = new AbortController();
+
+    try {
+      const res = await fetch(
+        `https://id.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title.replace(/ /g, "_"))}`,
+        { signal: state.wikiAbort.signal }
+      );
+      if (!res.ok) throw new Error("Not found");
+      const data = await res.json();
+      if (!data.extract) throw new Error("Empty");
+      const pageUrl =
+        (data.content_urls && data.content_urls.desktop && data.content_urls.desktop.page) ||
+        `https://id.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`;
+      state.wikiCache[item.id] = { extract: data.extract, url: pageUrl };
+      if (state.activeItem && state.activeItem.id === item.id && state.activeStoryTab === "wiki") {
+        renderStoryTabContent();
+      }
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      const searchUrl = `https://id.wikipedia.org/w/index.php?search=${encodeURIComponent(title + " " + item.province)}`;
+      body.innerHTML = `
+        <h3>Ringkasan Wikipedia Belum Tersedia</h3>
+        <p>Artikel khusus untuk "${esc(title)}" belum ditemukan di Wikipedia Indonesia atau koneksi sedang offline.</p>
+        <a href="${esc(searchUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">Cari di Wikipedia Indonesia</a>
+      `;
+    }
   }
 
   function updateModalButtons() {
@@ -704,50 +923,7 @@
     if (!list.length || !state.activeItem) return;
     let idx = list.findIndex((x) => x.id === state.activeItem.id);
     if (idx === -1) idx = 0;
-    const nextIdx = (idx + delta + list.length) % list.length;
-    openStoryModal(list[nextIdx].id);
-  }
-
-  async function loadWikipediaSummary() {
-    if (!state.activeItem) return;
-    const title = state.activeItem.wikiTitle || state.activeItem.name;
-    const wikiText = $("#wikiText");
-    const wikiBtn = $("#loadWikiBtn");
-    const wikiLink = $("#wikiExtLink");
-
-    wikiBtn.disabled = true;
-    wikiBtn.textContent = "Memuat dari Wikipedia...";
-    wikiText.textContent = "Sedang menghubungi Wikipedia Indonesia...";
-
-    if (state.wikiAbort) state.wikiAbort.abort();
-    state.wikiAbort = new AbortController();
-
-    try {
-      const res = await fetch(
-        `https://id.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title.replace(/ /g, "_"))}`,
-        { signal: state.wikiAbort.signal }
-      );
-      if (!res.ok) throw new Error("Not found");
-      const data = await res.json();
-      if (data.extract) {
-        wikiText.textContent = data.extract;
-        if (data.content_urls && data.content_urls.desktop && data.content_urls.desktop.page) {
-          wikiLink.href = data.content_urls.desktop.page;
-          wikiLink.style.display = "inline";
-        }
-        wikiBtn.style.display = "none";
-      } else {
-        throw new Error("Empty extract");
-      }
-    } catch (err) {
-      if (err.name === "AbortError") return;
-      wikiText.textContent = `Belum ada artikel ringkasan khusus untuk "${title}" di Wikipedia Indonesia, atau koneksi sedang offline. Kamu tetap bisa mencari rujukan resminya di situs pencarian Wikipedia.`;
-      wikiLink.href = `https://id.wikipedia.org/w/index.php?search=${encodeURIComponent(title + " " + state.activeItem.province)}`;
-      wikiLink.textContent = "Cari di Wikipedia Indonesia";
-      wikiLink.style.display = "inline";
-      wikiBtn.disabled = false;
-      wikiBtn.textContent = "Coba muat ulang";
-    }
+    openStoryModal(list[(idx + delta + list.length) % list.length].id);
   }
 
   function toggleAudioNarration() {
@@ -771,7 +947,7 @@
     window.speechSynthesis.speak(utter);
   }
 
-  /* ===== Quiz (2 Modes: Province & Domain) ===== */
+  /* ===== Quiz (2 Modes) ===== */
   function initQuiz() {
     document.querySelectorAll("[data-qmode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -784,9 +960,7 @@
     $("#quizPoolBtn").addEventListener("click", () => {
       state.quiz.pool = state.quiz.pool === "curated" ? "all" : "curated";
       $("#quizPoolBtn").textContent =
-        state.quiz.pool === "curated"
-          ? "Tingkat: Populer & UNESCO"
-          : "Tingkat: Semua 2.727 Budaya";
+        state.quiz.pool === "curated" ? "Tingkat: Populer & UNESCO" : "Tingkat: Semua 2.727 Budaya";
       nextQuizQuestion();
     });
 
@@ -815,30 +989,26 @@
     state.quiz.current = target;
     state.quiz.locked = false;
 
-    const isProvMode = state.quiz.mode === "province";
-    const correct = isProvMode ? target.province : target.domain;
-    const choicesSource = isProvMode
+    const isProv = state.quiz.mode === "province";
+    const correct = isProv ? target.province : target.domain;
+    const source = isProv
       ? state.meta.provinces.filter((p) => p !== correct && p !== "Warisan Bersama")
       : state.meta.domains.filter((d) => d !== correct);
+    const options = [correct].concat(source.sort(() => Math.random() - 0.5).slice(0, 3)).sort(() => Math.random() - 0.5);
 
-    const wrong = choicesSource.sort(() => Math.random() - 0.5).slice(0, 3);
-    const options = [correct].concat(wrong).sort(() => Math.random() - 0.5);
-
-    $("#quizHintMeta").textContent = isProvMode
+    $("#quizHintMeta").textContent = isProv
       ? `Domain: ${target.domain} · Penetapan ${target.year}`
       : `Asal: ${target.province} · Penetapan ${target.year}`;
     $("#quizCultureName").textContent = target.name;
-    $("#quizQuestionText").textContent = isProvMode
+    $("#quizQuestionText").textContent = isProv
       ? "Dari provinsi manakah Warisan Budaya Takbenda ini berasal?"
       : "Masuk ke dalam domain resmi apakah Warisan Budaya Takbenda ini?";
 
     $("#quizOptions").innerHTML = options
       .map((opt) => `<button type="button" class="quiz-opt" data-ans="${esc(opt)}">${esc(opt)}</button>`)
       .join("");
-
-    const fb = $("#quizFeedback");
-    fb.className = "quiz-feedback";
-    fb.textContent = "";
+    $("#quizFeedback").className = "quiz-feedback";
+    $("#quizFeedback").textContent = "";
     $("#quizActions").innerHTML = "";
   }
 
@@ -868,16 +1038,16 @@
     const fb = $("#quizFeedback");
     fb.className = "quiz-feedback show";
     fb.innerHTML = ok
-      ? `<strong>Tepat!</strong> ${esc(target.name)} berasal dari <strong>${esc(target.province)}</strong> (${esc(target.domain)}, penetapan ${esc(target.year)}).`
-      : `<strong>Belum tepat.</strong> Jawaban yang benar adalah <strong>${esc(correct)}</strong>. ${esc(target.name)} ditetapkan pada ${esc(target.year)}.`;
+      ? `<strong>Tepat!</strong> ${esc(target.name)} berasal dari <strong>${esc(target.province)}</strong> (${esc(target.domain)}, ${esc(target.year)}).`
+      : `<strong>Belum tepat.</strong> Jawaban yang benar adalah <strong>${esc(correct)}</strong>.`;
 
     $("#quizActions").innerHTML = `
       <button type="button" class="btn btn-primary btn-sm" data-next-q>Soal berikutnya</button>
-      <button type="button" class="btn btn-outline btn-sm" data-read-q="${esc(target.id)}">Baca cerita ${esc(target.name)}</button>
+      <button type="button" class="btn btn-outline btn-sm" data-read-q="${esc(target.id)}">Lihat foto &amp; cerita</button>
     `;
   }
 
-  /* ===== Paspor Budaya & Real JSON Export ===== */
+  /* ===== Paspor Budaya & JSON Export ===== */
   function renderPaspor() {
     const reads = getRead();
     const favs = getFavs();
@@ -890,7 +1060,7 @@
     $("#pasporFavCount").textContent = String(favs.length);
 
     const badges = [
-      { name: "Pembaca Pertama (1 cerita)", unlocked: reads.length >= 1 },
+      { name: "Pembaca Pertama (1)", unlocked: reads.length >= 1 },
       { name: "Penjelajah 5 Cerita", unlocked: reads.length >= 5 },
       { name: "Lintas 3 Provinsi", unlocked: uniqueProvs.size >= 3 },
       { name: "Kolektor Favorit (3+)", unlocked: favs.length >= 3 },
@@ -930,7 +1100,7 @@
     showToast("Catatan Paspor Budaya diunduh (JSON).");
   }
 
-  /* ===== Community Story Submission Form ===== */
+  /* ===== Community Story Form ===== */
   function initCommunityForm() {
     const textarea = $("#storyText");
     const charCount = $("#charCount");
@@ -979,15 +1149,65 @@
       status.className = "form-status ok";
       e.target.reset();
       charCount.textContent = "0 / 700 karakter";
-
       resetFilters();
       $("#katalog").scrollIntoView({ behavior: "smooth" });
       showToast("Cerita baru ditambahkan ke katalog.");
     });
   }
 
-  /* ===== Wire All Events ===== */
+  /* ===== Wire Events ===== */
   function bindEvents() {
+    /* Showcase tabs & portrait clicks */
+    $("#showcaseTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-showcase]");
+      if (!btn) return;
+      state.showcaseKey = btn.dataset.showcase;
+      document.querySelectorAll("#showcaseTabs .chip").forEach((c) => c.classList.toggle("active", c === btn));
+      renderPortraitShowcase();
+    });
+
+    $("#portraitGrid").addEventListener("click", (e) => {
+      const card = e.target.closest("[data-open-showcase]");
+      if (card) openStoryModal(card.dataset.openShowcase);
+    });
+
+    $("#featureThumbs").addEventListener("click", (e) => {
+      const thumb = e.target.closest("[data-open-thumb]");
+      if (thumb) openStoryModal(thumb.dataset.openThumb);
+    });
+
+    /* Province strip & collapsible timeline */
+    $("#provinceStrip").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-jump-prov]");
+      if (!btn) return;
+      resetFilters();
+      state.provinceFilter = btn.dataset.jumpProv;
+      $("#provinceSelect").value = state.provinceFilter;
+      applyFiltersAndRender(true);
+      $("#katalog").scrollIntoView({ behavior: "smooth" });
+      showToast("Menampilkan budaya dari " + state.provinceFilter);
+    });
+
+    $("#toggleTimelineBtn").addEventListener("click", () => {
+      const wrap = $("#timelineWrap");
+      const open = wrap.style.display === "none";
+      wrap.style.display = open ? "block" : "none";
+      $("#toggleTimelineBtn").setAttribute("aria-expanded", String(open));
+      $("#toggleTimelineBtn").textContent = open ? "Sembunyikan Lini Masa" : "Lihat Lini Masa 2013-2026";
+    });
+
+    $("#yearBars").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-jump-year]");
+      if (!btn) return;
+      resetFilters();
+      state.yearFilter = btn.dataset.jumpYear;
+      $("#yearSelect").value = state.yearFilter;
+      applyFiltersAndRender(true);
+      $("#katalog").scrollIntoView({ behavior: "smooth" });
+      showToast("Menampilkan penetapan tahun " + state.yearFilter);
+    });
+
+    /* Catalog filters */
     let searchTimer = null;
     $("#searchInput").addEventListener("input", (e) => {
       clearTimeout(searchTimer);
@@ -1047,8 +1267,15 @@
 
     $("#randomStoryBtn").addEventListener("click", () => {
       if (!state.items.length) return;
-      const pick = state.items[Math.floor(Math.random() * state.items.length)];
-      openStoryModal(pick.id);
+      openStoryModal(state.items[Math.floor(Math.random() * state.items.length)].id);
+    });
+
+    /* Flashcard controls */
+    $("#flashcardBtn").addEventListener("click", toggleFlashcardFlip);
+    $("#flipCardBtn").addEventListener("click", toggleFlashcardFlip);
+    $("#nextFlashBtn").addEventListener("click", nextFlashcard);
+    $("#openFlashStoryBtn").addEventListener("click", () => {
+      if (state.flashItem) openStoryModal(state.flashItem.id);
     });
 
     /* Modal Events */
@@ -1064,6 +1291,11 @@
       if (e.key === "ArrowLeft") stepModal(-1);
     });
 
+    $("#storyTabs").addEventListener("click", (e) => {
+      const tab = e.target.closest("[data-stab]");
+      if (tab) setActiveStoryTab(tab.dataset.stab);
+    });
+
     $("#ttsBtn").addEventListener("click", toggleAudioNarration);
     $("#markReadBtn").addEventListener("click", () => {
       if (state.activeItem) toggleRead(state.activeItem.id);
@@ -1077,19 +1309,18 @@
       document.documentElement.style.setProperty("--story-scale", String(cfg.scale));
       $("#fontSizeBtn").textContent = `Ukuran teks: ${cfg.label}`;
     });
-    $("#loadWikiBtn").addEventListener("click", loadWikipediaSummary);
     $("#modalPrevBtn").addEventListener("click", () => stepModal(-1));
     $("#modalNextBtn").addEventListener("click", () => stepModal(1));
     $("#modalRandomBtn").addEventListener("click", () => {
-      const pick = state.items[Math.floor(Math.random() * state.items.length)];
-      if (pick) openStoryModal(pick.id);
+      if (!state.items.length) return;
+      openStoryModal(state.items[Math.floor(Math.random() * state.items.length)].id);
     });
     $("#modalCopyBtn").addEventListener("click", async () => {
       if (!state.activeItem) return;
       const s = state.activeItem.isCommunity
         ? state.activeItem.customStory
         : window.RUANGRAGAM_STORIES.getStory(state.activeItem).hook;
-      const text = `${state.activeItem.name} (${state.activeItem.province}, penetapan ${state.activeItem.year}): ${s} - RuangRagam`;
+      const text = `${state.activeItem.name} (${state.activeItem.province}, ${state.activeItem.year}): ${s} - RuangRagam`;
       try {
         await navigator.clipboard.writeText(text);
         showToast("Ringkasan cerita disalin.");
@@ -1117,5 +1348,5 @@
   initHeroVideo();
   initCommunityForm();
   bindEvents();
-  loadDataset();
+  loadAllData();
 })();
