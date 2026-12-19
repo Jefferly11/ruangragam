@@ -253,6 +253,9 @@
     });
 
     const prog = $("#scrollProgress");
+    const mbnLinks = document.querySelectorAll("#mobileBottomNav .mbn-item");
+    const sectionIds = ["beranda", "sorotan", "daerah", "katalog", "kuis"];
+
     window.addEventListener(
       "scroll",
       () => {
@@ -261,6 +264,23 @@
       },
       { passive: true }
     );
+
+    if ("IntersectionObserver" in window && mbnLinks.length) {
+      const io = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              mbnLinks.forEach((l) => l.classList.toggle("active", l.dataset.mbn === entry.target.id));
+            }
+          });
+        },
+        { rootMargin: "-35% 0px -55% 0px" }
+      );
+      sectionIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) io.observe(el);
+      });
+    }
   }
 
   /* ===== Cinematic Background Video & Vertical Scene Rail (01-04) ===== */
